@@ -16,6 +16,8 @@ import logging
 from datetime import datetime
 from typing import List, Dict, Iterator
 from contextlib import contextmanager
+from data_validation import DataValidator
+from data_preprocessing import DataPreprocessor
 
 # ============================================================================
 # SECTION 1: LOGGING SETUP (Production Monitoring)
@@ -941,26 +943,32 @@ async def get_recommendation(user_id: str):
 @app.post("/feedback")
 async def submit_feedback(request: FeedbackRequest):
     """
-    Submit a user's movie rating (like/dislike).
+    Submit a user's movie rating (like/dislike) with validation and preprocessing.
     
-    WHAT IT DOES:
-    This is the "feedback collection" endpoint. Users call this after watching
-    a movie to rate it. The system saves the rating and may trigger retraining
-    if enough feedback has been collected.
+    WHAT THIS DOES:
+    This is the main endpoint where users submit their movie ratings.
+    It's like a reception desk - users come here to give feedback, and we process it!
     
     HOW IT WORKS (Step by step):
-    1. Validates the request:
-       - Checks that the movie exists in the catalog
-       - Checks that rating is 0 or 1 (not some other number)
-    2. Saves the feedback to the database (marked as unprocessed)
-    3. Checks if retraining should be triggered:
-       - Counts unprocessed feedback
-       - If count >= RETRAIN_THRESHOLD, triggers retraining
-    4. Returns a response indicating:
-       - Whether feedback was saved successfully
-       - Whether retraining was triggered
-       - How many unprocessed feedback items remain
-    
+    1. VALIDATION: Check if the data is correct and complete
+       - Is user_id provided? Is it a string?
+       - Is movie_name provided? Is it a string?
+       - Is rating provided? Is it 0 or 1?
+       
+    2. PREPROCESSING: Clean up and standardize the data
+       - Remove extra spaces: "  sarah  " → "sarah"
+       - Normalize movie name: "die hard" → "Die Hard"
+       - Ensure rating is an integer
+       
+    3. BUSINESS VALIDATION: Check if movie exists in our catalog
+       - Is "Die Hard" in our list of movies?
+       
+    4. SAVE FEEDBACK: Store the rating in the database
+       - Save it so we can use it later for recommendations
+       
+    5. CHECK RETRAINING: See if we should update the user's profile
+       - If user has given 3+ ratings, update their preferences
+       
     EXAMPLE REQUEST:
         POST /feedback
         Body (JSON):
@@ -969,75 +977,142 @@ async def submit_feedback(request: FeedbackRequest):
             "movie_name": "Die Hard",
             "rating": 1
         }
+        
+        Note: You can also send messy data like:
+        {
+            "user_id": "  sarah  ",
+            "movie_name": "die  hard",
+            "rating": 1
+        }
+        The preprocessing will clean it up!
     
-    EXAMPLE RESPONSE:
+    EXAMPLE RESPONSE (Success):
         {
             "status": "success",
             "message": "Feedback recorded: Die Hard - 👍",
             "retrained": false,
-            "unprocessed_feedback_count": 1
+            "unprocessed_feedback_count": 1,
+            "validation": "passed",
+            "preprocessing": "applied"
         }
         
-        (After 3rd rating):
+        After 3rd rating (triggers retraining):
         {
             "status": "success",
             "message": "Feedback recorded: The Matrix - 👍",
-            "retrained": true,  // Retraining was triggered!
-            "unprocessed_feedback_count": 0  // All processed now
+            "retrained": true,  // Profile was updated!
+            "unprocessed_feedback_count": 0,  // All feedback processed
+            "validation": "passed",
+            "preprocessing": "applied"
         }
     
-    THE LEARNING LOOP:
-    This endpoint is part of the continuous learning loop:
-    1. User gets recommendation → watches movie
-    2. User calls this endpoint → rates the movie
-    3. System saves rating → checks if retraining needed
-    4. If enough ratings → retraining updates profile
-    5. Next recommendation → uses updated (better) profile
+    EXAMPLE RESPONSE (Error - Validation Failed):
+        Status Code: 400
+        {
+            "detail": "Validation errors: ['user_id cannot be empty or whitespace only', 'rating must be 0 (dislike) or 1 (like)']"
+        }
+    
+    EXAMPLE RESPONSE (Error - Movie Not Found):
+        Status Code: 404
+        {
+            "detail": "Movie 'Star Wars' not found"
+        }
+    
+    WHAT IS VALIDATION?
+    Validation checks if data is correct BEFORE we use it. It's like checking
+    if you have your keys before leaving the house!
+    
+    WHAT IS PREPROCESSING?
+    Preprocessing cleans up data to make it consistent. It's like organizing
+    your desk - everything ends up in the right place and format!
     
     Args:
-        request: FeedbackRequest object containing:
-                - user_id: str - Who gave this rating
-                - movie_name: str - Which movie was rated
-                - rating: int - 1 = liked, 0 = disliked
+        request: A FeedbackRequest object containing:
+            - user_id: str - Who is giving this rating (e.g., "sarah")
+            - movie_name: str - Which movie they're rating (e.g., "Die Hard")
+            - rating: int - Their rating: 1 = liked it, 0 = didn't like it
     
     Returns:
-        dict: Response containing:
+        A dictionary with the result:
             - status: "success" if everything worked
-            - message: Human-readable confirmation message
-            - retrained: bool - Whether retraining was triggered
-            - unprocessed_feedback_count: int - How many ratings waiting to be processed
+            - message: A friendly message telling what happened
+            - retrained: True if we updated the user's profile, False otherwise
+            - unprocessed_feedback_count: How many ratings are waiting to be processed
+            - validation: "passed" - confirmation that validation worked
+            - preprocessing: "applied" - confirmation that data was cleaned
     
     Raises:
         HTTPException: 
-            - 404 if movie not found in catalog
-            - 400 if rating is not 0 or 1
-            - 500 if database error occurs
+            - 400: If validation fails (bad data format)
+            - 404: If movie doesn't exist in our catalog
+            - 500: If something unexpected goes wrong (database error, etc.)
     
-    Side Effects:
-        - Saves feedback to database
-        - May trigger profile retraining
-        - May mark feedback as processed
+    THE LEARNING LOOP:
+    This endpoint is part of a continuous learning system:
+    1. User gets a movie recommendation
+    2. User watches the movie
+    3. User calls this endpoint to rate it (like/dislike)
+    4. System saves the rating
+    5. After 3 ratings, system updates user's preferences (retraining)
+    6. Next recommendation is better because system learned from feedback!
     """
     try:
-        # Validate movie exists
-        if request.movie_name not in MOVIES:
-            raise HTTPException(status_code=404, detail=f"Movie '{request.movie_name}' not found")
+        # Create our validation and preprocessing tools
+        # Think of these as helpers that will check and clean our data
+        validator = DataValidator()      # This checks if data is correct
+        preprocessor = DataPreprocessor()  # This cleans up the data
         
-        # Validate rating
-        if request.rating not in [0, 1]:
-            raise HTTPException(status_code=400, detail="Rating must be 0 (dislike) or 1 (like)")
+        # Convert the request object to a dictionary (easier to work with)
+        # A dictionary is like a box with labeled compartments
+        rating_data = {
+            "user_id": request.user_id,        # Who is giving the rating
+            "movie_name": request.movie_name,  # Which movie they're rating
+            "rating": request.rating           # Did they like it? (1) or not? (0)
+        }
         
-        # Save feedback
-        save_feedback(request.user_id, request.movie_name, request.rating)
+        # STEP 1: Validate the data
+        # Check if the data is correct BEFORE we do anything with it
+        # Returns: (True/False, list of errors if any)
+        is_valid, errors = validator.validate_rating(rating_data)
         
-        # Check if we should retrain
-        retrained = check_and_retrain(request.user_id)
+        # If validation failed, stop here and tell the user what's wrong
+        if not is_valid:
+            logger.error(f"Validation failed: {errors}")
+            # Return error 400 (Bad Request) with details about what's wrong
+            raise HTTPException(status_code=400, detail=f"Validation errors: {errors}")
+        
+        # STEP 2: Preprocess the data
+        # Clean up the data: remove extra spaces, normalize movie names, etc.
+        # Example: "die  hard" becomes "Die Hard"
+        processed_data = preprocessor.preprocess_rating(rating_data)
+        
+        # STEP 3: Additional business logic validation
+        # Check if the movie actually exists in our movie catalog
+        # We do this AFTER preprocessing so we check the cleaned movie name
+        if processed_data["movie_name"] not in MOVIES:
+            # Movie not found - return error 404 (Not Found)
+            raise HTTPException(status_code=404, detail=f"Movie '{processed_data['movie_name']}' not found")
+        
+        # STEP 4: Save feedback to the database
+        # Now that data is validated and cleaned, save it!
+        # We use processed_data (the cleaned version) not the original
+        save_feedback(
+            processed_data["user_id"],      # Cleaned user ID (no extra spaces)
+            processed_data["movie_name"],    # Normalized movie name (proper case)
+            processed_data["rating"]         # Rating as integer (0 or 1)
+        )
+        
+        # STEP 5: Check if we should retrain the user's profile
+        # If user has given 3+ ratings, update their preferences automatically
+        retrained = check_and_retrain(processed_data["user_id"])
         
         return {
             "status": "success",
-            "message": f"Feedback recorded: {request.movie_name} - {'👍' if request.rating == 1 else '👎'}",
+            "message": f"Feedback recorded: {processed_data['movie_name']} - {'👍' if processed_data['rating'] == 1 else '👎'}",
             "retrained": retrained,
-            "unprocessed_feedback_count": count_unprocessed_feedback(request.user_id)
+            "unprocessed_feedback_count": count_unprocessed_feedback(processed_data["user_id"]),
+            "validation": "passed",
+            "preprocessing": "applied"
         }
         
     except HTTPException:
